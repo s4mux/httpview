@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Fails in seconds rather than after six builds.
+  verify:
+    name: Verify the tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag must match Cargo.toml
+        run: |
+          manifest=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$manifest" != "$tag" ]; then
+            echo "Cargo.toml says $manifest but the tag is $tag" >&2
+            exit 1
+          fi
+      - name: Changelog must have an entry
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          grep -q "^## \[$tag\]" CHANGELOG.md || {
+            echo "CHANGELOG.md has no section for $tag" >&2
+            exit 1
+          }
+
+  build:
+    name: ${{ matrix.name }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux_amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          # Static build, for distributions with an older glibc.
+          - name: linux_amd64_static
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            apt: musl-tools
+          - name: linux_arm64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            apt: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+          - name: darwin_amd64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - name: darwin_arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: windows_amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross-compilation tooling
+        if: matrix.apt != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+
+      # Only consulted for the target it names, so it is harmless elsewhere.
+      - name: Build
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          staging="httpview_${version}_${{ matrix.name }}"
+          mkdir -p "$staging"
+          cp README.md CHANGELOG.md LICENSE "$staging/"
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            cp "target/${{ matrix.target }}/release/httpview.exe" "$staging/"
+            7z a "$staging.zip" "$staging" > /dev/null
+            echo "ASSET=$staging.zip" >> "$GITHUB_ENV"
+          else
+            cp "target/${{ matrix.target }}/release/httpview" "$staging/"
+            tar -czf "$staging.tar.gz" "$staging"
+            echo "ASSET=$staging.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd artifacts
+          sha256sum ./* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Release notes from the changelog
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # Stop at the next version heading, or at the link definitions
+          # at the foot of the file when this is the oldest section.
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]"              { capture = 1; next }
+            capture && (/^## \[/ || /^\[[^]]+\]: /) { exit }
+            capture                                { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > notes.md
+          echo "--- release notes ---"
+          cat notes.md
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*
+          body_path: notes.md
+          fail_on_unmatched_files: true
