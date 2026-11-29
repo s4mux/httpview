@@ -274,12 +274,16 @@ fn a_slow_server_times_out_with_a_plain_message() {
 }
 
 #[test]
-fn a_refused_connection_is_reported_plainly() {
-    // Port 1 on loopback refuses rather than hanging.
+fn an_unreachable_port_is_reported_plainly() {
+    // Linux and macOS refuse the connection to port 1; Windows drops it and
+    // the request times out instead. Either way it is a short, readable
+    // message, which is the property worth asserting rather than which of
+    // the two classifications arrives.
     let error =
         client::send(&get("http://127.0.0.1:1/"), Duration::from_secs(2)).expect_err("must fail");
     assert!(
-        error.starts_with("could not connect"),
+        error.starts_with("could not connect") || error == "timed out",
         "unhelpful message: {error}"
     );
+    assert!(error.len() < 120, "not a wall of text: {error}");
 }
